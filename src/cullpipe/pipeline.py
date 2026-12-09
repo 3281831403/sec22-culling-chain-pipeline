@@ -4,9 +4,10 @@
 against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
 run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The intake validates each line once and the accepted records are filed in the
+index once.  Nothing in the state depends on wall clock time, insertion order
+of a hash table or the identity of a process, so two builds of the same batch
+serialise to the same bytes and render the same summary.
 """
 
 from __future__ import annotations
@@ -24,16 +25,11 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
     meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     index_obj = index_mod.build(records, meter=meter)
+    rejected = 0
+    for count in reasons.values():
+        rejected += count
     return {
         "capacity": capacity,
         "records": records,
@@ -41,9 +37,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
-            "reject_reasons": reasons,
+            "accepted": len(records),
+            "rejected": rejected,
+            "reject_reasons": dict(reasons),
             "requests": 0,
             "hits": 0,
         },
@@ -51,7 +47,14 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one condition; ``{"ok": bool, "hits": [...]}``.
+
+    A malformed condition is refused here, before any counter, cache entry or
+    charged unit is touched, so a burst of junk cannot move the run summary.
+    """
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
