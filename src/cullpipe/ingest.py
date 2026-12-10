@@ -1,15 +1,13 @@
 """Intake for raw 视锥剔除链 output.
 
 The collector hands over one text line per entry, six pipe separated segments:
-timestamp, 阶段, tier, 单元, 实例数 and 备注.  The
-collector is supposed to drop most junk upstream, so intake stays forgiving: a
-line carrying at least four segments is kept, missing trailing segments are
-filled in, extra segments are ignored, and a timestamp that does not parse
-becomes 0 rather than costing the whole event.  Downstream stages assume the six
-documented segments are present.
+timestamp, 阶段, tier, 单元, 实例数 and 备注.  Intake is strict: a line is
+kept only when every segment parses and falls inside its documented range,
+otherwise the line is dropped and counted under a short reason code.  Tier
+names are normalised to lower case so a casing slip never splits one tier
+into two.
 
-Each accepted line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs five units.
+Each line, kept or dropped, is charged one unit.
 """
 
 from __future__ import annotations
@@ -20,7 +18,15 @@ from . import Meter
 
 LEVELS = ("coarse", "normal", "strict", "exact")
 
-_TIER_SEEN = re.compile(r"[A-Za-z]+")
+MSG_MAX = 110
+TS_MIN = 1600000000
+TS_MAX = 1900000000
+COUNT_MAX = 65535
+
+_TS = re.compile(r"[0-9]{10}\Z")
+_STAGE = re.compile(r"[a-z][a-z0-9_]{2,24}\Z")
+_CELL = re.compile(r"cell-[0-9]{3}\Z")
+_COUNT = re.compile(r"[0-9]{1,6}\Z")
 
 
 def clean_message(message):
@@ -37,30 +43,54 @@ def parse_lines(lines, meter=None):
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+
+    def drop(code):
+        reasons[code] = reasons.get(code, 0) + 1
+
     for line in lines:
         meter.charge(1)
-        text = line.strip()
-        parts = text.split("|")
-        if len(parts) < 4:
-            reasons["bad_fields"] = reasons.get("bad_fields", 0) + 1
+        parts = line.strip().split("|")
+        if len(parts) != 6:
+            drop("bad_fields")
             continue
-        meter.charge(2)
-        fields = (parts + ["", "", ""])[:6]
-        ts_text, key, tier, e1, e2, message = fields
-        try:
-            stamp = int(ts_text)
-        except ValueError:
-            stamp = 0
+        ts_text, key, tier, cell, count_text, message = parts
+        if not _TS.match(ts_text):
+            drop("bad_ts")
+            continue
+        stamp = int(ts_text)
+        if not TS_MIN <= stamp <= TS_MAX:
+            drop("bad_ts")
+            continue
+        if not _STAGE.match(key):
+            drop("bad_stage")
+            continue
+        tier = tier.lower()
+        if tier not in LEVELS:
+            drop("bad_tier")
+            continue
+        if not _CELL.match(cell):
+            drop("bad_cell")
+            continue
+        if not _COUNT.match(count_text):
+            drop("bad_count")
+            continue
+        count = int(count_text)
+        if not 1 <= count <= COUNT_MAX:
+            drop("bad_count")
+            continue
+        note = clean_message(message)
+        if not note or len(note) > MSG_MAX:
+            drop("bad_note")
+            continue
         records.append(
             {
                 "id": len(records),
                 "ts": stamp,
                 "stage": key,
                 "tier": tier,
-                "cell": e1,
-                "count": int(e2) if e2.isdigit() else 0,
-                "note": clean_message(message),
+                "cell": cell,
+                "count": count,
+                "note": note,
             }
         )
-        meter.charge(2)
     return records, reasons

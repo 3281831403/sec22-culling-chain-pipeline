@@ -1,24 +1,24 @@
 """Key index over accepted records.
 
-The index keeps the record payloads next to the key postings so a lookup can
-materialise a hit without a second pass over the source.  Tier floors are
-answered from per-rank buckets, which is why every record is filed under a
-numeric rank at build time.
+The index keeps the record payloads next to the 阶段 postings so a lookup can
+materialise a hit without a second pass over the source.
 
-Serialisation writes the whole structure as JSON with one space of indentation:
-easy to inspect by hand, which matters while the field names are still moving.
+Serialisation is compact and deterministic: records are written as rows of
+vocabulary indices (one vocabulary each for 阶段, 单元 and 备注 words), the
+payload is compressed, and no wall clock reading is included, so the same
+batch always serialises to the same bytes.
 """
 
 from __future__ import annotations
 
 import json
-import time
+import zlib
 
 from . import Meter
 
 LEVELS = ("coarse", "normal", "strict", "exact")
 
-_RANK = {"coarse": 0, "strict": 2, "exact": 3}
+_RANK = {name: position for position, name in enumerate(LEVELS)}
 
 _MAGIC = "CU21"
 
@@ -29,14 +29,8 @@ def tier_rank(tier):
 
 
 def _structure(records, postings):
-    ranks = [tier_rank(record["tier"]) for record in records]
-    by_sev = {rank: [] for rank in range(len(LEVELS))}
-    for record, rank in zip(records, ranks):
-        by_sev[rank].append(record["id"])
     return {
-        "records": list(records),
-        "ranks": ranks,
-        "by_sev": by_sev,
+        "records": records,
         "postings": postings,
         "vocab": sorted(postings),
     }
@@ -54,20 +48,58 @@ def build(records, meter=None):
 
 def serialize(index):
     """Write the index out as bytes."""
+    records = index["records"]
+    stages = sorted({record["stage"] for record in records})
+    cells = sorted({record["cell"] for record in records})
+    words = sorted({word for record in records for word in record["note"].split(" ")})
+    stage_of = {name: position for position, name in enumerate(stages)}
+    cell_of = {name: position for position, name in enumerate(cells)}
+    word_of = {word: position for position, word in enumerate(words)}
+    rows = [
+        [
+            record["ts"],
+            stage_of[record["stage"]],
+            _RANK[record["tier"]],
+            cell_of[record["cell"]],
+            record["count"],
+            [word_of[word] for word in record["note"].split(" ")],
+        ]
+        for record in records
+    ]
     payload = {
         "magic": _MAGIC,
-        "built_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": {key: sorted(ids) for key, ids in index["postings"].items()},
+        "stages": stages,
+        "cells": cells,
+        "words": words,
+        "rows": rows,
     }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return zlib.compress(raw.encode("utf-8"), 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
+    payload = json.loads(zlib.decompress(data).decode("utf-8"))
     if payload.get("magic") != _MAGIC:
         raise ValueError("unknown index payload")
-    records = payload["records"]
-    postings = {key: list(ids) for key, ids in payload["postings"].items()}
+    stages = payload["stages"]
+    cells = payload["cells"]
+    words = payload["words"]
+    records = []
+    for position, row in enumerate(payload["rows"]):
+        stamp, stage_pos, tier_pos, cell_pos, count, word_positions = row
+        records.append(
+            {
+                "id": position,
+                "ts": stamp,
+                "stage": stages[stage_pos],
+                "tier": LEVELS[tier_pos],
+                "cell": cells[cell_pos],
+                "count": count,
+                "note": " ".join(words[word] for word in word_positions),
+            }
+        )
+    postings = {}
+    for record in records:
+        postings.setdefault(record["stage"], []).append(record["id"])
     return _structure(records, postings)

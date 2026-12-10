@@ -1,32 +1,43 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: counters plus the busiest 单元.  It is rendered with a readable
-layout because it is pasted into review tickets, and the wall clock reading is
-kept so a slow run can be spotted without extra tooling.
+flat: intake counters, the 阶段 list, request counters, cache counters and
+the busiest 单元.  It carries no wall clock reading, so the same run always
+renders the same text.
 """
 
 from __future__ import annotations
 
 import json
-import time
 
 
 def build(state):
     """Collect the counters for a run."""
     stats = state["stats"]
+    cache_stats = state["cache"].stats()
+    records = state["records"]
+    stages = sorted({record["stage"] for record in records})
+    cell_counts = {}
+    for record in records:
+        cell = record["cell"]
+        cell_counts[cell] = cell_counts.get(cell, 0) + 1
+    top = sorted(cell_counts.items(), key=lambda item: (-item[1], item[0]))[:3]
+    reasons = stats.get("reject_reasons", {})
     return {
         "accepted": int(stats.get("accepted", 0)),
         "rejected": int(stats.get("rejected", 0)),
-        "reject_reasons": dict(stats.get("reject_reasons", {})),
-        "records": int(stats.get("accepted", 0)) + int(stats.get("rejected", 0)),
+        "reject_reasons": {code: reasons[code] for code in sorted(reasons)},
+        "records": int(stats.get("accepted", 0)),
+        "stages": stages,
         "requests": int(stats.get("requests", 0)),
         "hits": int(stats.get("hits", 0)),
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
+        "cache_hits": int(cache_stats.get("hits", 0)),
+        "cache_misses": int(cache_stats.get("misses", 0)),
+        "top_cells": [{"cell": cell, "count": count} for cell, count in top],
+        "version": "1",
     }
 
 
 def render(report):
     """Render a summary as text."""
-    return json.dumps(report, indent=1)
+    return json.dumps(report, indent=1, sort_keys=True)
